@@ -32,7 +32,10 @@ class DLPNOExclusionFirewall:
 
     _DLPNO_TOKEN_RE = re.compile(r"\bDLPNO\b|DLPNO-", re.IGNORECASE)
     _LED_TOKEN_RE = re.compile(r"\bLED\b|-LED\b", re.IGNORECASE)
-    _OPT_TOKEN_RE = re.compile(r"\b(?:VERYTIGHT|TIGHT|LOOSE)?OPT\b", re.IGNORECASE)
+    _OPT_TOKEN_RE = re.compile(
+        r"\b(?:(?:VERYTIGHT|TIGHT|LOOSE|GDIIS-|L-)?C?OPT(?:TS)?|OPTTS|NUMGRAD)\b",
+        re.IGNORECASE,
+    )
     _DOLED_BLOCK_RE = re.compile(r"\bDoLED\s+true\b", re.IGNORECASE)
 
     @classmethod
@@ -60,10 +63,10 @@ class DLPNOExclusionFirewall:
                 "energy decomposition requires explicit is_led_analysis=True."
             )
 
-        if is_opt:
+        if is_opt or cls._OPT_TOKEN_RE.search(method_clean):
             raise ValueError(
                 "DLPNOExclusionFirewall: DLPNO-LED is strictly restricted to fixed-geometry "
-                "single-point energy decomposition (is_opt=False)."
+                "single-point energy decomposition (is_opt=False; Opt/OptTS/COPT/NumGrad forbidden)."
             )
 
         if is_cbs:
@@ -81,9 +84,11 @@ class DLPNOExclusionFirewall:
     @classmethod
     def validate_deck(cls, deck_text: str, *, is_led_analysis: bool = False) -> None:
         """Inspect an ORCA input deck and fail closed on forbidden DLPNO directives."""
+        cleaned_lines = [line.split("#", 1)[0] for line in deck_text.splitlines()]
+        cleaned_text = "\n".join(cleaned_lines)
         bang_lines = [
-            line.split("#", 1)[0].strip()
-            for line in deck_text.splitlines()
+            line.strip()
+            for line in cleaned_lines
             if line.lstrip().startswith("!")
         ]
         header_text = " ".join(bang_lines)
@@ -100,18 +105,33 @@ class DLPNOExclusionFirewall:
         if cls._OPT_TOKEN_RE.search(header_text):
             raise ValueError(
                 "DLPNOExclusionFirewall: DLPNO-LED deck cannot request geometry optimization "
-                "(Opt/TightOpt); fixed-geometry single-point only."
+                "or numerical gradients (Opt/OptTS/COPT/GDIIS-COPT/TightOpt/VeryTightOpt/LooseOpt/NumGrad); "
+                "fixed-geometry single-point only."
             )
 
-        if not (cls._LED_TOKEN_RE.search(header_text) or cls._DOLED_BLOCK_RE.search(deck_text)):
+        if not (cls._LED_TOKEN_RE.search(header_text) or cls._DOLED_BLOCK_RE.search(cleaned_text)):
             raise ValueError(
                 "DLPNOExclusionFirewall: is_led_analysis=True requires explicit LED keywords "
                 "(e.g., 'DLPNO-LED', 'LED', or '%mdci DoLED true end') in the ORCA deck."
             )
 
 
+_BASIS_OVERRIDE_RE = re.compile(
+    r'\bBasis\s+(?:"([^"]+)"|([A-Za-z0-9_+()*,-]+))',
+    re.IGNORECASE,
+)
+_NEWGTO_OVERRIDE_RE = re.compile(
+    r'\bNewGTO\s+([A-Za-z]{1,2}\d*|[0-9]+)\s+(?:"([^"]+)"|([A-Za-z0-9_+()*,-]+))',
+    re.IGNORECASE,
+)
+
+
 def validate_deck_core_valence_consistency(deck_text: str) -> None:
-    """Fail-closed check blocking NoFrozenCore / FC_NONE on valence-only bases in raw ORCA decks."""
+    """Fail-closed check blocking NoFrozenCore / FC_NONE on valence-only bases in raw ORCA decks.
+
+    Inspects both ``!`` keyword lines and ``%basis ... end`` blocks (``Basis "..."`` and
+    ``NewGTO`` overrides) after stripping ``#`` comments.
+    """
     cleaned_lines = [line.split("#", 1)[0] for line in deck_text.splitlines()]
     cleaned_text = "\n".join(cleaned_lines)
     if not re.search(r"\bno_?frozen_?core\b|\bfc_none\b", cleaned_text, re.IGNORECASE):
@@ -122,6 +142,71 @@ def validate_deck_core_valence_consistency(deck_text: str) -> None:
         stripped = line.lstrip()
         if stripped.startswith("!"):
             header_tokens.extend(stripped[1:].split())
+
+    # Parse %basis ... end blocks for global Basis "..." and per-element NewGTO overrides.
+    in_basis_block = False
+    global_basis_overrides: list[str] = []
+    for line in cleaned_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not in_basis_block:
+            if re.match(r"^%basis\b", stripped, re.IGNORECASE):
+                in_basis_block = True
+                rest = re.sub(r"^%basis\b", "", stripped, count=1, flags=re.IGNORECASE).strip()
+                if rest:
+                    for m in _BASIS_OVERRIDE_RE.finditer(rest):
+                        b_name = (m.group(1) or m.group(2) or "").strip()
+                        if b_name:
+                            global_basis_overrides.append(b_name)
+                    for m in _NEWGTO_OVERRIDE_RE.finditer(rest):
+                        elem_raw = m.group(1).strip()
+                        gto_basis = (m.group(2) or m.group(3) or "").strip()
+                        if gto_basis and elem_raw.upper() not in {"H", "HE", "1", "2"}:
+                            if not is_core_valence_basis(gto_basis):
+                                raise ValueError(
+                                    "Core-valence basis consistency violation: %basis NewGTO "
+                                    f"override {elem_raw!r} -> {gto_basis!r} is valence-only "
+                                    "under all-electron correlation (NoFrozenCore / FC_NONE). "
+                                    "Use a core-valence basis family "
+                                    "(cc-pCVXZ, aug-cc-pCVXZ, cc-pwCVXZ, or aug-cc-pwCVXZ)."
+                                )
+                    if re.search(r"\bend\b\s*$", rest, re.IGNORECASE) and not _NEWGTO_OVERRIDE_RE.search(rest):
+                        in_basis_block = False
+            continue
+
+        # Inside %basis block
+        for m in _BASIS_OVERRIDE_RE.finditer(stripped):
+            b_name = (m.group(1) or m.group(2) or "").strip()
+            if b_name:
+                global_basis_overrides.append(b_name)
+
+        for m in _NEWGTO_OVERRIDE_RE.finditer(stripped):
+            elem_raw = m.group(1).strip()
+            gto_basis = (m.group(2) or m.group(3) or "").strip()
+            if gto_basis and elem_raw.upper() not in {"H", "HE", "1", "2"}:
+                if not is_core_valence_basis(gto_basis):
+                    raise ValueError(
+                        "Core-valence basis consistency violation: %basis NewGTO "
+                        f"override {elem_raw!r} -> {gto_basis!r} is valence-only "
+                        "under all-electron correlation (NoFrozenCore / FC_NONE). "
+                        "Use a core-valence basis family "
+                        "(cc-pCVXZ, aug-cc-pCVXZ, cc-pwCVXZ, or aug-cc-pwCVXZ)."
+                    )
+
+        if re.fullmatch(r"end", stripped, re.IGNORECASE):
+            in_basis_block = False
+
+    if global_basis_overrides:
+        for b_name in global_basis_overrides:
+            if not is_core_valence_basis(b_name):
+                raise ValueError(
+                    "Core-valence basis consistency violation: %basis Basis override "
+                    f"{b_name!r} is valence-only under all-electron correlation "
+                    "(NoFrozenCore / FC_NONE). Use a core-valence basis family "
+                    "(cc-pCVXZ, aug-cc-pCVXZ, cc-pwCVXZ, or aug-cc-pwCVXZ)."
+                )
+        return
 
     if any(is_core_valence_basis(tok) for tok in header_tokens):
         return

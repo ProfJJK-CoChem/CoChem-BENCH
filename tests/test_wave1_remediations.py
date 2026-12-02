@@ -27,6 +27,8 @@ from cochem_bench.extrapolate import (
     CBS_QUALITY_BENCHMARK_QUALIFIED,
     CBS_QUALITY_NON_BENCHMARK_DZ_TZ_WARNING,
     cbs_extrapolate,
+    extrapolate_corr_power,
+    extrapolate_scf_exponential,
 )
 from cochem_bench.orca_runner import run_orca_calculation, run_orca_input
 from cochem_bench.orca_writer import (
@@ -35,6 +37,7 @@ from cochem_bench.orca_writer import (
     generate_counterpoise_input,
     generate_dlpno_ccsd_f12,
     generate_dlpno_ccsd_f12_with_metadata,
+    validate_deck_core_valence_consistency,
 )
 from cochem_bench.provider import dispatch_operation
 from cochem_bench.verifier import (
@@ -357,3 +360,111 @@ def test_t1_d1_single_reference_caveat_present_in_all_verifier_metadata(tmp_path
     loaded = json.loads(prov_path.read_text(encoding="utf-8"))
     assert loaded["single_reference_caveat"] == T1_D1_SINGLE_REFERENCE_CAVEAT
     assert loaded["t1_d1_is_sufficient_proof"] is False
+
+
+# ==============================================================================
+# 5. V-A6 Audit Hardening Regression Tests
+# ==============================================================================
+def test_va6_commented_doled_refused_and_optts_copt_numgrad_blocked_on_dlpno_led() -> None:
+    """V-A6 fix 1: commented '# DoLED true' cannot bypass DLPNO firewall; OptTS/COPT/NumGrad blocked."""
+    commented_doled_deck = (
+        "! DLPNO-CCSD(T) cc-pVTZ AutoAux\n"
+        "%mdci\n"
+        "  # DoLED true\n"
+        "end\n"
+        "* xyz 0 1\nH 0 0 0\nH 0 0 0.74\n*\n"
+    )
+    with pytest.raises(ValueError, match="DLPNOExclusionFirewall"):
+        DLPNOExclusionFirewall.validate_deck(commented_doled_deck, is_led_analysis=True)
+
+    # Active (uncommented) DoLED true on fixed-geometry SP is accepted
+    active_doled_deck = (
+        "! DLPNO-CCSD(T) cc-pVTZ AutoAux\n"
+        "%mdci\n"
+        "  DoLED true\n"
+        "end\n"
+        "* xyz 0 1\nH 0 0 0\nH 0 0 0.74\n*\n"
+    )
+    DLPNOExclusionFirewall.validate_deck(active_doled_deck, is_led_analysis=True)
+
+    for forbidden_opt_kw in (
+        "Opt",
+        "OptTS",
+        "COPT",
+        "GDIIS-COPT",
+        "TightOpt",
+        "VeryTightOpt",
+        "LooseOpt",
+        "NumGrad",
+    ):
+        opt_led_deck = (
+            f"! DLPNO-CCSD(T) LED {forbidden_opt_kw} cc-pVTZ AutoAux\n"
+            "* xyz 0 1\nH 0 0 0\nH 0 0 0.74\n*\n"
+        )
+        with pytest.raises(ValueError, match="DLPNOExclusionFirewall"):
+            DLPNOExclusionFirewall.validate_deck(opt_led_deck, is_led_analysis=True)
+
+        with pytest.raises(ValueError, match="DLPNOExclusionFirewall"):
+            DLPNOExclusionFirewall.validate(
+                f"DLPNO-CCSD(T) LED {forbidden_opt_kw}",
+                is_led_analysis=True,
+                is_opt=False,
+            )
+
+
+def test_va6_basis_block_valence_override_blocked_under_nofrozencore(tmp_path: Path) -> None:
+    """V-A6 fix 2: %basis Basis / NewGTO valence overrides must fail closed even if ! line has cc-pCVTZ."""
+    basis_override_deck = (
+        "! CCSD(T) cc-pCVTZ NoFrozenCore\n"
+        "%basis\n"
+        '  Basis "cc-pVTZ"\n'
+        "end\n"
+        "* xyz 0 1\nO 0 0 0\nH 0 0 0.96\n*\n"
+    )
+    with pytest.raises(ValueError, match="Core-valence basis consistency"):
+        validate_deck_core_valence_consistency(basis_override_deck)
+    with pytest.raises(ValueError, match="Core-valence basis consistency"):
+        run_orca_input(basis_override_deck, tmp_path / "blocked_basis_override")
+
+    newgto_heavy_valence_deck = (
+        "! CCSD(T) cc-pCVTZ NoFrozenCore\n"
+        "%basis\n"
+        '  NewGTO O "def2-TZVP" end\n'
+        "end\n"
+        "* xyz 0 1\nO 0 0 0\nH 0 0 0.96\n*\n"
+    )
+    with pytest.raises(ValueError, match="Core-valence basis consistency"):
+        validate_deck_core_valence_consistency(newgto_heavy_valence_deck)
+
+    # Valid core-valence %basis override and H-only valence NewGTO must pass
+    valid_cv_override_deck = (
+        "! CCSD(T) NoFrozenCore\n"
+        "%basis\n"
+        '  Basis "cc-pwCVTZ"\n'
+        '  NewGTO H "cc-pVTZ" end\n'
+        "end\n"
+        "* xyz 0 1\nO 0 0 0\nH 0 0 0.96\n*\n"
+    )
+    validate_deck_core_valence_consistency(valid_cv_override_deck)
+
+
+def test_va6_standalone_cbs_helpers_warn_and_fail_strict_on_dz_tz() -> None:
+    """V-A6 fix 3: standalone (2,3) SCF and correlation CBS helpers emit warning and support strict_benchmark."""
+    with pytest.warns(UserWarning, match="NON_BENCHMARK_DZ_TZ_WARNING"):
+        scf_cbs = extrapolate_scf_exponential(-76.026, -76.057, x=2, y=3, alpha=4.42)
+    assert scf_cbs < -76.057
+
+    with pytest.warns(UserWarning, match="NON_BENCHMARK_DZ_TZ_WARNING"):
+        corr_cbs = extrapolate_corr_power(-0.214, -0.275, x=2, y=3, beta=3.0)
+    assert corr_cbs < -0.275
+
+    with pytest.raises(ValueError, match="NON_BENCHMARK_DZ_TZ_WARNING"):
+        extrapolate_scf_exponential(-76.026, -76.057, x=2, y=3, alpha=4.42, strict_benchmark=True)
+
+    with pytest.raises(ValueError, match="NON_BENCHMARK_DZ_TZ_WARNING"):
+        extrapolate_corr_power(-0.214, -0.275, x=2, y=3, beta=3.0, strict_benchmark=True)
+
+    # (3,4) passes strict_benchmark=True cleanly
+    assert extrapolate_scf_exponential(-76.057, -76.065, x=3, y=4, alpha=5.46, strict_benchmark=True) < -76.065
+    assert extrapolate_corr_power(-0.275, -0.290, x=3, y=4, beta=3.0, strict_benchmark=True) < -0.290
+

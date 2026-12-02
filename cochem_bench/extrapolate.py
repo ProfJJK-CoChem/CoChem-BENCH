@@ -46,12 +46,47 @@ class CBSExtrapolationResult(BaseModel):
     provenance_tag: str = "[D]"
 
 
+def _check_cbs_cardinal_quality(
+    x: int,
+    y: int,
+    *,
+    basis_family: str | None = None,
+    strict_benchmark: bool = False,
+    emit_warning: bool = True,
+    stacklevel: int = 3,
+) -> tuple[str, bool, list[str], list[str]]:
+    """Evaluate CBS cardinal-pair quality tier and enforce the (2,3) DZ/TZ warning/gate."""
+    if x > 2:
+        return CBS_QUALITY_BENCHMARK_QUALIFIED, True, [], []
+
+    family_clause = f" for basis family {basis_family!r}" if basis_family else ""
+    warn_msg = (
+        f"NON_BENCHMARK_DZ_TZ_WARNING: two-point ({x},{y}) DZ/TZ CBS extrapolation"
+        f"{family_clause} (e.g., cc-pVDZ/cc-pVTZ or def2-SVP/def2-TZVP) "
+        "is NOT benchmark-qualified due to severe DZ basis-set incompleteness. "
+        "Use (3,4) (TZ/QZ) or (4,5) (QZ/5Z) for benchmark-quality CBS extrapolations."
+    )
+    if strict_benchmark:
+        raise ValueError(warn_msg)
+    if emit_warning:
+        warnings.warn(warn_msg, UserWarning, stacklevel=stacklevel)
+    return (
+        CBS_QUALITY_NON_BENCHMARK_DZ_TZ_WARNING,
+        False,
+        [warn_msg],
+        list(RECOMMENDED_BENCHMARK_CBS_PAIRS),
+    )
+
+
 def extrapolate_scf_exponential(
     e_scf_x: float,
     e_scf_y: float,
     x: int,
     y: int,
     alpha: float,
+    *,
+    strict_benchmark: bool = False,
+    _emit_dz_tz_warning: bool = True,
 ) -> float:
     """Two-point exponential SCF CBS extrapolation.
 
@@ -62,6 +97,13 @@ def extrapolate_scf_exponential(
         raise ValueError(f"Cardinal numbers must satisfy 2 <= x < y; got x={x}, y={y}")
     if alpha <= 0.0:
         raise ValueError(f"Exponential parameter alpha must be positive; got {alpha}")
+    _check_cbs_cardinal_quality(
+        x,
+        y,
+        strict_benchmark=strict_benchmark,
+        emit_warning=_emit_dz_tz_warning,
+        stacklevel=3,
+    )
     denom = math.expm1(alpha * (math.sqrt(float(y)) - math.sqrt(float(x))))
     return float(e_scf_y + (e_scf_y - e_scf_x) / denom)
 
@@ -72,6 +114,9 @@ def extrapolate_corr_power(
     x: int,
     y: int,
     beta: float = 3.0,
+    *,
+    strict_benchmark: bool = False,
+    _emit_dz_tz_warning: bool = True,
 ) -> float:
     """Two-point inverse-power correlation CBS extrapolation (Helgaker X^-beta).
 
@@ -82,6 +127,13 @@ def extrapolate_corr_power(
         raise ValueError(f"Cardinal numbers must satisfy 2 <= x < y; got x={x}, y={y}")
     if beta <= 0.0:
         raise ValueError(f"Power exponent beta must be positive; got {beta}")
+    _check_cbs_cardinal_quality(
+        x,
+        y,
+        strict_benchmark=strict_benchmark,
+        emit_warning=_emit_dz_tz_warning,
+        stacklevel=3,
+    )
     cx = float(x) ** beta
     cy = float(y) ** beta
     return float((cy * e_corr_y - cx * e_corr_x) / (cy - cx))
@@ -125,25 +177,16 @@ def cbs_extrapolate(
     canon_family = canonicalize_basis_family(basis_family)
     params = get_cbs_parameters(canon_family, x, y)
 
-    cbs_warnings: list[str] = []
-    recommended_pairs: list[str] = []
-    cbs_quality_tier = CBS_QUALITY_BENCHMARK_QUALIFIED
-    benchmark_qualified = True
-
-    if x <= 2:
-        cbs_quality_tier = CBS_QUALITY_NON_BENCHMARK_DZ_TZ_WARNING
-        benchmark_qualified = False
-        recommended_pairs = list(RECOMMENDED_BENCHMARK_CBS_PAIRS)
-        warn_msg = (
-            f"NON_BENCHMARK_DZ_TZ_WARNING: two-point ({x},{y}) DZ/TZ CBS extrapolation "
-            f"for basis family {canon_family!r} (e.g., cc-pVDZ/cc-pVTZ or def2-SVP/def2-TZVP) "
-            "is NOT benchmark-qualified due to severe DZ basis-set incompleteness. "
-            "Use (3,4) (TZ/QZ) or (4,5) (QZ/5Z) for benchmark-quality CBS extrapolations."
+    cbs_quality_tier, benchmark_qualified, cbs_warnings, recommended_pairs = (
+        _check_cbs_cardinal_quality(
+            x,
+            y,
+            basis_family=canon_family,
+            strict_benchmark=strict_benchmark,
+            emit_warning=True,
+            stacklevel=3,
         )
-        if strict_benchmark:
-            raise ValueError(warn_msg)
-        cbs_warnings.append(warn_msg)
-        warnings.warn(warn_msg, UserWarning, stacklevel=2)
+    )
 
     eff_alpha = float(alpha) if alpha is not None else params.alpha
     if beta is not None:
@@ -157,8 +200,24 @@ def cbs_extrapolate(
     else:
         raise ValueError(f"Unsupported CBS scheme {scheme!r}; use 'helgaker', 'neese_valeev', or 'f12'.")
 
-    e_scf_cbs = extrapolate_scf_exponential(float(e_scf_x), float(e_scf_y), x, y, eff_alpha)
-    e_corr_cbs = extrapolate_corr_power(float(e_corr_x), float(e_corr_y), x, y, eff_beta)
+    e_scf_cbs = extrapolate_scf_exponential(
+        float(e_scf_x),
+        float(e_scf_y),
+        x,
+        y,
+        eff_alpha,
+        strict_benchmark=strict_benchmark,
+        _emit_dz_tz_warning=False,
+    )
+    e_corr_cbs = extrapolate_corr_power(
+        float(e_corr_x),
+        float(e_corr_y),
+        x,
+        y,
+        eff_beta,
+        strict_benchmark=strict_benchmark,
+        _emit_dz_tz_warning=False,
+    )
     e_tot_cbs = e_scf_cbs + e_corr_cbs
 
     return CBSExtrapolationResult(
