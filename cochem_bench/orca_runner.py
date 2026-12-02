@@ -22,7 +22,11 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from .orca_parser import OrcaEnergyResult, parse_orca_energy
-from .orca_writer import generate_dlpno_ccsd_f12_with_metadata
+from .orca_writer import (
+    DLPNOExclusionFirewall,
+    generate_dlpno_ccsd_f12_with_metadata,
+    validate_deck_core_valence_consistency,
+)
 from .verifier import audit_diagnostics, export_provenance_json
 
 _ORCA_NORMAL_TERMINATION_MARKER = "****ORCA TERMINATED NORMALLY****"
@@ -313,12 +317,16 @@ def run_orca_input(
     require_opt_converged: bool | None = None,
     provenance_output_path: str | Path | None = None,
     input_metadata: dict[str, Any] | None = None,
+    is_led_analysis: bool = False,
 ) -> OrcaRunResult:
     """Execute a real ORCA 6 input deck, verify output strictly, and return SHA-256 provenance."""
     if not deck_text or not deck_text.strip():
         raise ValueError("ORCA input deck must be a non-empty string.")
     if not re.fullmatch(r"[A-Za-z0-9._-]+", job_name):
         raise ValueError(f"Invalid job_name {job_name!r}; must match [A-Za-z0-9._-]+.")
+
+    DLPNOExclusionFirewall.validate_deck(deck_text, is_led_analysis=is_led_analysis)
+    validate_deck_core_valence_consistency(deck_text)
 
     binary = resolve_orca_binary(orca_bin)
     binary_sha256 = _sha256_file(binary)
@@ -464,7 +472,7 @@ def run_orca_calculation(
     workdir: str | Path,
     *,
     basis: str = "cc-pVDZ-F12",
-    method: str = "DLPNO-CCSD(T)-F12",
+    method: str = "CCSD(T)-F12/RI",
     is_opt: bool = False,
     in_hess: str = "XTB2",
     rel_mode: str = "auto",
@@ -472,13 +480,15 @@ def run_orca_calculation(
     charge: int = 0,
     mult: int = 1,
     nprocs: int = 1,
-    pno_setting: str = "TightPNO",
+    pno_setting: str = "",
     maxcore: int | None = None,
     job_name: str = "bench_job",
     orca_bin: str | Path | None = None,
     timeout_seconds: float = 600.0,
+    is_led_analysis: bool = False,
+    frozen_core: bool = True,
 ) -> OrcaRunResult:
-    """Generate a valid ORCA 6.1.1 deck and execute it live through ``run_orca_input``."""
+    """Generate a valid canonical ORCA 6.1.1 deck and execute it live through ``run_orca_input``."""
     deck, basis_meta = generate_dlpno_ccsd_f12_with_metadata(
         coords=coords,
         basis=basis,
@@ -492,6 +502,8 @@ def run_orca_calculation(
         method=method,
         pno_setting=pno_setting,
         maxcore=maxcore,
+        is_led_analysis=is_led_analysis,
+        frozen_core=frozen_core,
     )
     return run_orca_input(
         deck_text=deck,
@@ -500,13 +512,18 @@ def run_orca_calculation(
         orca_bin=orca_bin,
         timeout_seconds=timeout_seconds,
         spin_multiplicity=mult,
+        has_core_valence=bool(basis_meta.get("core_valence_basis", False)),
         require_opt_converged=is_opt,
+        is_led_analysis=is_led_analysis,
         input_metadata={
             "method": method,
             "basis": basis,
             "effective_basis": basis_meta["effective_basis"],
             "basis_swapped": basis_meta["basis_swapped"],
             "basis_warnings": basis_meta["warnings"],
+            "frozen_core": frozen_core,
+            "core_valence_basis": basis_meta["core_valence_basis"],
+            "is_led_analysis": is_led_analysis,
             "is_opt": is_opt,
             "rel_mode": rel_mode,
             "charge": charge,

@@ -35,6 +35,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cbs.add_argument("-y", "--cardinal-y", type=int, default=4)
     p_cbs.add_argument("--basis-family", default="cc-pVnZ")
     p_cbs.add_argument("--scheme", choices=["helgaker", "neese_valeev", "f12"], default="helgaker")
+    p_cbs.add_argument(
+        "--strict-benchmark",
+        action="store_true",
+        help="Fail closed on non-benchmark (2,3) DZ/TZ two-point extrapolations.",
+    )
 
     p_orca = sub.add_parser("parse-orca", help="Parse an ORCA output file.")
     p_orca.add_argument("path", type=Path, help="Path to ORCA .out file.")
@@ -72,6 +77,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             y=args.cardinal_y,
             basis_family=args.basis_family,
             scheme=args.scheme,
+            strict_benchmark=args.strict_benchmark,
         )
         print(res.model_dump_json(indent=2))
         return 0

@@ -9,11 +9,16 @@ Two-point Complete Basis Set (CBS) extrapolations:
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .constants import canonicalize_basis_family, get_cbs_parameters
+
+CBS_QUALITY_BENCHMARK_QUALIFIED = "BENCHMARK_QUALIFIED"
+CBS_QUALITY_NON_BENCHMARK_DZ_TZ_WARNING = "NON_BENCHMARK_DZ_TZ_WARNING"
+RECOMMENDED_BENCHMARK_CBS_PAIRS: tuple[str, ...] = ("(3,4) TZ/QZ", "(4,5) QZ/5Z")
 
 
 class CBSExtrapolationResult(BaseModel):
@@ -34,6 +39,10 @@ class CBSExtrapolationResult(BaseModel):
     e_total_cbs_eh: float
     delta_scf_eh: float
     delta_corr_eh: float
+    cbs_quality_tier: str = CBS_QUALITY_BENCHMARK_QUALIFIED
+    benchmark_qualified: bool = True
+    warnings: list[str] = Field(default_factory=list)
+    recommended_pairs: list[str] = Field(default_factory=list)
     provenance_tag: str = "[D]"
 
 
@@ -92,12 +101,17 @@ def cbs_extrapolate(
     scheme: Literal["helgaker", "neese_valeev", "f12"] = "helgaker",
     alpha: float | None = None,
     beta: float | None = None,
+    strict_benchmark: bool = False,
 ) -> CBSExtrapolationResult:
     """Perform verified two-point SCF + correlation CBS extrapolation.
 
     Either (e_corr_x, e_corr_y) or (e_tot_x, e_tot_y) must be supplied.
     If total energies are supplied instead of correlation energies,
     E_corr(n) = E_tot(n) - E_SCF(n) is computed directly.
+
+    Two-point (2,3) DZ/TZ extrapolations (e.g., cc-pVDZ/cc-pVTZ or def2-SVP/def2-TZVP)
+    are explicitly flagged as ``NON_BENCHMARK_DZ_TZ_WARNING`` with ``benchmark_qualified=False``,
+    and fail closed with ``ValueError`` when ``strict_benchmark=True``.
     """
     if e_corr_x is None or e_corr_y is None:
         if e_tot_x is not None and e_tot_y is not None:
@@ -110,6 +124,26 @@ def cbs_extrapolate(
 
     canon_family = canonicalize_basis_family(basis_family)
     params = get_cbs_parameters(canon_family, x, y)
+
+    cbs_warnings: list[str] = []
+    recommended_pairs: list[str] = []
+    cbs_quality_tier = CBS_QUALITY_BENCHMARK_QUALIFIED
+    benchmark_qualified = True
+
+    if x <= 2:
+        cbs_quality_tier = CBS_QUALITY_NON_BENCHMARK_DZ_TZ_WARNING
+        benchmark_qualified = False
+        recommended_pairs = list(RECOMMENDED_BENCHMARK_CBS_PAIRS)
+        warn_msg = (
+            f"NON_BENCHMARK_DZ_TZ_WARNING: two-point ({x},{y}) DZ/TZ CBS extrapolation "
+            f"for basis family {canon_family!r} (e.g., cc-pVDZ/cc-pVTZ or def2-SVP/def2-TZVP) "
+            "is NOT benchmark-qualified due to severe DZ basis-set incompleteness. "
+            "Use (3,4) (TZ/QZ) or (4,5) (QZ/5Z) for benchmark-quality CBS extrapolations."
+        )
+        if strict_benchmark:
+            raise ValueError(warn_msg)
+        cbs_warnings.append(warn_msg)
+        warnings.warn(warn_msg, UserWarning, stacklevel=2)
 
     eff_alpha = float(alpha) if alpha is not None else params.alpha
     if beta is not None:
@@ -143,6 +177,10 @@ def cbs_extrapolate(
         e_total_cbs_eh=e_tot_cbs,
         delta_scf_eh=e_scf_cbs - float(e_scf_y),
         delta_corr_eh=e_corr_cbs - float(e_corr_y),
+        cbs_quality_tier=cbs_quality_tier,
+        benchmark_qualified=benchmark_qualified,
+        warnings=cbs_warnings,
+        recommended_pairs=recommended_pairs,
     )
 
 

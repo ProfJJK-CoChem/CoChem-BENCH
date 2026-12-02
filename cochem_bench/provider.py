@@ -66,6 +66,7 @@ def dispatch_operation(operation: str, payload: dict[str, Any]) -> dict[str, Any
             scheme=payload.get("scheme", "helgaker"),
             alpha=payload.get("alpha"),
             beta=payload.get("beta"),
+            strict_benchmark=bool(payload.get("strict_benchmark", False)),
         )
         return res.model_dump(mode="json")
 
