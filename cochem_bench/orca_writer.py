@@ -14,10 +14,208 @@ from .basis_manager import (
     ORCA6_EXPLICIT_F12_CABS_ELEMENTS,
     get_atomic_number,
     is_3d_transition_metal,
+    is_core_valence_basis,
     is_heavy_element,
     normalize_element_symbol,
     requires_scalar_relativistic,
+    validate_core_valence_basis_consistency,
 )
+
+
+class DLPNOExclusionFirewall:
+    """Pipeline 5.0.0 fail-closed firewall prohibiting local-pair DLPNO methods.
+
+    Blocks any DLPNO ranking, PES, geometry optimization, or CBS extrapolation request.
+    Fixed-geometry ``DLPNO-LED`` energy decomposition is permitted ONLY when explicitly
+    flagged with ``is_led_analysis=True`` and ``is_opt=False`` / ``is_cbs=False``.
+    """
+
+    _DLPNO_TOKEN_RE = re.compile(r"\bDLPNO\b|DLPNO-", re.IGNORECASE)
+    _LED_TOKEN_RE = re.compile(r"\bLED\b|-LED\b", re.IGNORECASE)
+    _OPT_TOKEN_RE = re.compile(
+        r"\b(?:(?:VERYTIGHT|TIGHT|LOOSE|GDIIS-|L-)?C?OPT(?:TS)?|OPTTS|NUMGRAD)\b",
+        re.IGNORECASE,
+    )
+    _DOLED_BLOCK_RE = re.compile(r"\bDoLED\s+true\b", re.IGNORECASE)
+
+    @classmethod
+    def validate(
+        cls,
+        method: str,
+        *,
+        is_led_analysis: bool = False,
+        is_opt: bool = False,
+        is_cbs: bool = False,
+    ) -> None:
+        """Raise ``ValueError`` if a forbidden DLPNO method is requested."""
+        if not isinstance(method, str) or not method.strip():
+            raise ValueError(f"Method must be a non-empty string, got {method!r}.")
+
+        method_clean = method.strip()
+        if not cls._DLPNO_TOKEN_RE.search(method_clean):
+            return
+
+        if not is_led_analysis:
+            raise ValueError(
+                f"DLPNOExclusionFirewall: local-pair DLPNO method {method_clean!r} is "
+                "strictly forbidden for ranking, PES, optimization, or CBS calculations. "
+                "Use canonical 'CCSD(T)' or 'CCSD(T)-F12/RI'. Fixed-geometry DLPNO-LED "
+                "energy decomposition requires explicit is_led_analysis=True."
+            )
+
+        if is_opt or cls._OPT_TOKEN_RE.search(method_clean):
+            raise ValueError(
+                "DLPNOExclusionFirewall: DLPNO-LED is strictly restricted to fixed-geometry "
+                "single-point energy decomposition (is_opt=False; Opt/OptTS/COPT/NumGrad forbidden)."
+            )
+
+        if is_cbs:
+            raise ValueError(
+                "DLPNOExclusionFirewall: DLPNO methods are strictly forbidden for CBS "
+                "extrapolations, even when is_led_analysis=True."
+            )
+
+        if not cls._LED_TOKEN_RE.search(method_clean):
+            raise ValueError(
+                f"DLPNOExclusionFirewall: is_led_analysis=True only permits explicit "
+                f"fixed-geometry DLPNO-LED energy decomposition methods, got {method_clean!r}."
+            )
+
+    @classmethod
+    def validate_deck(cls, deck_text: str, *, is_led_analysis: bool = False) -> None:
+        """Inspect an ORCA input deck and fail closed on forbidden DLPNO directives."""
+        cleaned_lines = [line.split("#", 1)[0] for line in deck_text.splitlines()]
+        cleaned_text = "\n".join(cleaned_lines)
+        bang_lines = [
+            line.strip()
+            for line in cleaned_lines
+            if line.lstrip().startswith("!")
+        ]
+        header_text = " ".join(bang_lines)
+        if not cls._DLPNO_TOKEN_RE.search(header_text):
+            return
+
+        if not is_led_analysis:
+            raise ValueError(
+                "DLPNOExclusionFirewall: ORCA input deck contains forbidden DLPNO keywords. "
+                "Use canonical 'CCSD(T)' or 'CCSD(T)-F12/RI', or pass is_led_analysis=True "
+                "exclusively for fixed-geometry DLPNO-LED analysis."
+            )
+
+        if cls._OPT_TOKEN_RE.search(header_text):
+            raise ValueError(
+                "DLPNOExclusionFirewall: DLPNO-LED deck cannot request geometry optimization "
+                "or numerical gradients (Opt/OptTS/COPT/GDIIS-COPT/TightOpt/VeryTightOpt/LooseOpt/NumGrad); "
+                "fixed-geometry single-point only."
+            )
+
+        if not (cls._LED_TOKEN_RE.search(header_text) or cls._DOLED_BLOCK_RE.search(cleaned_text)):
+            raise ValueError(
+                "DLPNOExclusionFirewall: is_led_analysis=True requires explicit LED keywords "
+                "(e.g., 'DLPNO-LED', 'LED', or '%mdci DoLED true end') in the ORCA deck."
+            )
+
+
+_BASIS_OVERRIDE_RE = re.compile(
+    r'\bBasis\s+(?:"([^"]+)"|([A-Za-z0-9_+()*,-]+))',
+    re.IGNORECASE,
+)
+_NEWGTO_OVERRIDE_RE = re.compile(
+    r'\bNewGTO\s+([A-Za-z]{1,2}\d*|[0-9]+)\s+(?:"([^"]+)"|([A-Za-z0-9_+()*,-]+))',
+    re.IGNORECASE,
+)
+
+
+def validate_deck_core_valence_consistency(deck_text: str) -> None:
+    """Fail-closed check blocking NoFrozenCore / FC_NONE on valence-only bases in raw ORCA decks.
+
+    Inspects both ``!`` keyword lines and ``%basis ... end`` blocks (``Basis "..."`` and
+    ``NewGTO`` overrides) after stripping ``#`` comments.
+    """
+    cleaned_lines = [line.split("#", 1)[0] for line in deck_text.splitlines()]
+    cleaned_text = "\n".join(cleaned_lines)
+    if not re.search(r"\bno_?frozen_?core\b|\bfc_none\b", cleaned_text, re.IGNORECASE):
+        return
+
+    header_tokens: list[str] = []
+    for line in cleaned_lines:
+        stripped = line.lstrip()
+        if stripped.startswith("!"):
+            header_tokens.extend(stripped[1:].split())
+
+    # Parse %basis ... end blocks for global Basis "..." and per-element NewGTO overrides.
+    in_basis_block = False
+    global_basis_overrides: list[str] = []
+    for line in cleaned_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not in_basis_block:
+            if re.match(r"^%basis\b", stripped, re.IGNORECASE):
+                in_basis_block = True
+                rest = re.sub(r"^%basis\b", "", stripped, count=1, flags=re.IGNORECASE).strip()
+                if rest:
+                    for m in _BASIS_OVERRIDE_RE.finditer(rest):
+                        b_name = (m.group(1) or m.group(2) or "").strip()
+                        if b_name:
+                            global_basis_overrides.append(b_name)
+                    for m in _NEWGTO_OVERRIDE_RE.finditer(rest):
+                        elem_raw = m.group(1).strip()
+                        gto_basis = (m.group(2) or m.group(3) or "").strip()
+                        if gto_basis and elem_raw.upper() not in {"H", "HE", "1", "2"}:
+                            if not is_core_valence_basis(gto_basis):
+                                raise ValueError(
+                                    "Core-valence basis consistency violation: %basis NewGTO "
+                                    f"override {elem_raw!r} -> {gto_basis!r} is valence-only "
+                                    "under all-electron correlation (NoFrozenCore / FC_NONE). "
+                                    "Use a core-valence basis family "
+                                    "(cc-pCVXZ, aug-cc-pCVXZ, cc-pwCVXZ, or aug-cc-pwCVXZ)."
+                                )
+                    if re.search(r"\bend\b\s*$", rest, re.IGNORECASE) and not _NEWGTO_OVERRIDE_RE.search(rest):
+                        in_basis_block = False
+            continue
+
+        # Inside %basis block
+        for m in _BASIS_OVERRIDE_RE.finditer(stripped):
+            b_name = (m.group(1) or m.group(2) or "").strip()
+            if b_name:
+                global_basis_overrides.append(b_name)
+
+        for m in _NEWGTO_OVERRIDE_RE.finditer(stripped):
+            elem_raw = m.group(1).strip()
+            gto_basis = (m.group(2) or m.group(3) or "").strip()
+            if gto_basis and elem_raw.upper() not in {"H", "HE", "1", "2"}:
+                if not is_core_valence_basis(gto_basis):
+                    raise ValueError(
+                        "Core-valence basis consistency violation: %basis NewGTO "
+                        f"override {elem_raw!r} -> {gto_basis!r} is valence-only "
+                        "under all-electron correlation (NoFrozenCore / FC_NONE). "
+                        "Use a core-valence basis family "
+                        "(cc-pCVXZ, aug-cc-pCVXZ, cc-pwCVXZ, or aug-cc-pwCVXZ)."
+                    )
+
+        if re.fullmatch(r"end", stripped, re.IGNORECASE):
+            in_basis_block = False
+
+    if global_basis_overrides:
+        for b_name in global_basis_overrides:
+            if not is_core_valence_basis(b_name):
+                raise ValueError(
+                    "Core-valence basis consistency violation: %basis Basis override "
+                    f"{b_name!r} is valence-only under all-electron correlation "
+                    "(NoFrozenCore / FC_NONE). Use a core-valence basis family "
+                    "(cc-pCVXZ, aug-cc-pCVXZ, cc-pwCVXZ, or aug-cc-pwCVXZ)."
+                )
+        return
+
+    if any(is_core_valence_basis(tok) for tok in header_tokens):
+        return
+
+    raise ValueError(
+        "Core-valence basis consistency violation: ORCA deck requests all-electron correlation "
+        "(NoFrozenCore / FC_NONE) without a core-valence basis family "
+        "(cc-pCVXZ, aug-cc-pCVXZ, cc-pwCVXZ, or aug-cc-pwCVXZ)."
+    )
 
 # Methods in ORCA 6.1.1 lacking analytic nuclear gradients (require explicit NumGrad on Opt)
 _NUMGRAD_REQUIRED_METHODS: frozenset[str] = frozenset({
@@ -326,11 +524,33 @@ def generate_dlpno_ccsd_f12_with_metadata(
     charge: int = 0,
     mult: int = 1,
     nprocs: int = 1,
-    method: str = "DLPNO-CCSD(T)-F12",
-    pno_setting: str = "TightPNO",
+    method: str = "CCSD(T)-F12/RI",
+    pno_setting: str = "",
     maxcore: int | None = None,
+    *,
+    is_led_analysis: bool = False,
+    frozen_core: bool = True,
 ) -> tuple[str, dict[str, Any]]:
-    """Generate an ORCA 6.1.1 input deck together with structured basis-resolution metadata."""
+    """Generate an ORCA 6.1.1 canonical input deck together with structured metadata.
+
+    Enforces ``DLPNOExclusionFirewall`` (canonical-only default ``CCSD(T)-F12/RI``;
+    fixed-geometry ``DLPNO-LED`` permitted only with ``is_led_analysis=True``) and
+    core-valence basis consistency (``frozen_core=False`` / ``NoFrozenCore`` requires
+    ``cc-pCVXZ``, ``aug-cc-pCVXZ``, ``cc-pwCVXZ``, or ``aug-cc-pwCVXZ``).
+    """
+    is_cbs_basis = ("/" in basis) or ("cbs" in basis.lower())
+    DLPNOExclusionFirewall.validate(
+        method,
+        is_led_analysis=is_led_analysis,
+        is_opt=is_opt,
+        is_cbs=is_cbs_basis,
+    )
+    validate_core_valence_basis_consistency(
+        basis,
+        frozen_core=frozen_core,
+        keywords=method,
+    )
+
     symbols, atomic_numbers = _extract_elements(coords)
     has_heavy = any(is_heavy_element(sym) for sym in symbols)
     has_3d_tm = any(is_3d_transition_metal(sym) for sym in symbols)
@@ -348,11 +568,16 @@ def generate_dlpno_ccsd_f12_with_metadata(
 
     basis_meta = resolve_relativistic_basis(basis, effective_rel, atomic_numbers, emit_warning=True)
     effective_basis = basis_meta["effective_basis"]
+    validate_core_valence_basis_consistency(
+        effective_basis,
+        frozen_core=frozen_core,
+        keywords=method,
+    )
     basis_block_lines = list(basis_meta["extra_basis_block_lines"])
 
     method_clean = method.strip()
     method_upper = method_clean.upper()
-    is_dlpno = "DLPNO-" in method_upper
+    is_dlpno = "DLPNO-" in method_upper or "DLPNO " in method_upper
     is_f12 = "-F12" in method_upper
 
     keywords: list[str] = ["!", method_clean]
@@ -371,8 +596,11 @@ def generate_dlpno_ccsd_f12_with_metadata(
         keywords.extend(aux_keywords)
         basis_block_lines.extend(cabs_lines)
     elif is_dlpno:
-        # Non-F12 DLPNO-CCSD(T) / DLPNO-CCSD(T1) still requires RI-C / AutoAux.
+        # Non-F12 DLPNO-LED still requires RI-C / AutoAux.
         keywords.append("AutoAux")
+
+    if not frozen_core and "NOFROZENCORE" not in method_upper:
+        keywords.append("NoFrozenCore")
 
     # Enforce DefGrid3 globally (mandatory for 3d TMs, relativistic DKH2/ZORA, and NumGrad stability).
     keywords.append("DefGrid3")
@@ -419,11 +647,15 @@ def generate_dlpno_ccsd_f12_with_metadata(
     lines.append("*")
 
     metadata = {
+        "method": method_clean,
         "requested_basis": basis_meta["requested_basis"],
         "effective_basis": effective_basis,
         "relativistic_hamiltonian": basis_meta["relativistic_hamiltonian"],
         "max_z": basis_meta["max_z"],
         "basis_swapped": basis_meta["basis_swapped"],
+        "frozen_core": frozen_core,
+        "core_valence_basis": is_core_valence_basis(effective_basis),
+        "is_led_analysis": is_led_analysis,
         "warnings": list(basis_meta["warnings"]),
         "provenance_comment": basis_meta["provenance_comment"],
     }
@@ -440,15 +672,18 @@ def generate_dlpno_ccsd_f12(
     charge: int = 0,
     mult: int = 1,
     nprocs: int = 1,
-    method: str = "DLPNO-CCSD(T)-F12",
-    pno_setting: str = "TightPNO",
+    method: str = "CCSD(T)-F12/RI",
+    pno_setting: str = "",
     maxcore: int | None = None,
+    *,
+    is_led_analysis: bool = False,
+    frozen_core: bool = True,
 ) -> str:
-    """
-    Generates ORCA 6.1.1 live-validated DLPNO-CCSD(T)-F12 / DLPNO-CCSD(T1) / canonical CCSD(T)
-    input decks with complete periodic-table scalar-relativistic handling (Z = 1..118),
-    explicit 3d transition-metal (Z = 21..30) relativistic/grid handling, proper F12 CABS
-    basis pairing, TightPNO for benchmark DLPNO methods, and NumGrad for numerical optimizations.
+    """Generate ORCA 6.1.1 canonical CCSD(T)-F12/RI / CCSD(T) input decks.
+
+    Legacy function name retained for API compatibility; default method is canonical
+    ``CCSD(T)-F12/RI`` and ``DLPNOExclusionFirewall`` fails closed on local-pair DLPNO
+    requests unless ``is_led_analysis=True`` is explicitly set for fixed-geometry DLPNO-LED.
     """
     deck, _ = generate_dlpno_ccsd_f12_with_metadata(
         coords=coords,
@@ -463,8 +698,14 @@ def generate_dlpno_ccsd_f12(
         method=method,
         pno_setting=pno_setting,
         maxcore=maxcore,
+        is_led_analysis=is_led_analysis,
+        frozen_core=frozen_core,
     )
     return deck
+
+
+generate_canonical_ccsd_f12_with_metadata = generate_dlpno_ccsd_f12_with_metadata
+generate_canonical_ccsd_f12 = generate_dlpno_ccsd_f12
 
 
 def generate_canonical_ccsd_t(
@@ -478,6 +719,8 @@ def generate_canonical_ccsd_t(
     mult: int = 1,
     nprocs: int = 1,
     maxcore: int | None = None,
+    *,
+    frozen_core: bool = True,
 ) -> str:
     """Generate an ORCA 6.1.1 canonical CCSD(T) single-point or NumGrad optimization deck."""
     return generate_dlpno_ccsd_f12(
@@ -493,6 +736,7 @@ def generate_canonical_ccsd_t(
         method="CCSD(T)",
         pno_setting="",
         maxcore=maxcore,
+        frozen_core=frozen_core,
     )
 
 
@@ -506,6 +750,10 @@ def generate_counterpoise_input(
     charge: int = 0,
     mult: int = 1,
     nprocs: int = 1,
+    *,
+    method: str = "CCSD(T)-F12/RI",
+    frozen_core: bool = True,
+    is_led_analysis: bool = False,
 ) -> dict[str, Any]:
     """
     Generates Boys-Bernardi counterpoise ORCA inputs for complex, monomer A, and monomer B.
@@ -526,6 +774,9 @@ def generate_counterpoise_input(
         charge=charge,
         mult=mult,
         nprocs=nprocs,
+        method=method,
+        frozen_core=frozen_core,
+        is_led_analysis=is_led_analysis,
     )
 
     # Monomer A (frag_a real, frag_b ghost)
@@ -541,6 +792,9 @@ def generate_counterpoise_input(
         charge=charge,
         mult=mult,
         nprocs=nprocs,
+        method=method,
+        frozen_core=frozen_core,
+        is_led_analysis=is_led_analysis,
     )
 
     # Monomer B (frag_b real, frag_a ghost)
@@ -556,6 +810,9 @@ def generate_counterpoise_input(
         charge=charge,
         mult=mult,
         nprocs=nprocs,
+        method=method,
+        frozen_core=frozen_core,
+        is_led_analysis=is_led_analysis,
     )
 
     result: dict[str, Any] = {

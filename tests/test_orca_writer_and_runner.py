@@ -82,22 +82,26 @@ def test_orca6_writer_eliminates_invalid_bare_cabs_and_relativistic_keywords() -
     feh = [("Fe", 0.0, 0.0, 0.0), ("H", 0.0, 0.0, 1.60)]
     og2 = [("Og", 0.0, 0.0, 0.0), ("H", 0.0, 0.0, 1.80)]
 
-    # 1. Light F12 SP
+    # 1. Light F12 SP (canonical CCSD(T)-F12/RI default; no DLPNO or TightPNO)
     deck_f12 = generate_dlpno_ccsd_f12(h2, basis="cc-pVDZ-F12", is_opt=False)
     tokens_f12 = _header_tokens(deck_f12)
+    assert "CCSD(T)-F12/RI" in tokens_f12
+    assert "DLPNO" not in deck_f12
+    assert "TightPNO" not in tokens_f12
     assert "CABS" not in tokens_f12
     assert "cc-pVDZ-F12-CABS" in tokens_f12
-    assert "TightPNO" in tokens_f12
     assert "AutoAux" in tokens_f12
     assert "NumGrad" not in tokens_f12
 
-    # 2. Light aug-cc-pVTZ F12 Opt -> includes TightPNO, cc-pVTZ-F12-CABS, aug-cc-pVTZ/C, NumGrad
+    # 2. Light aug-cc-pVTZ F12 Opt -> canonical CCSD(T)-F12/RI, cc-pVTZ-F12-CABS, aug-cc-pVTZ/C, NumGrad
     deck_opt = generate_dlpno_ccsd_f12(h2, basis="aug-cc-pVTZ", is_opt=True)
     tokens_opt = _header_tokens(deck_opt)
+    assert "CCSD(T)-F12/RI" in tokens_opt
+    assert "DLPNO" not in deck_opt
+    assert "TightPNO" not in tokens_opt
     assert "CABS" not in tokens_opt
     assert "cc-pVTZ-F12-CABS" in tokens_opt
     assert "aug-cc-pVTZ/C" in tokens_opt
-    assert "TightPNO" in tokens_opt
     assert "Opt" in tokens_opt
     assert "NumGrad" in tokens_opt
 
@@ -106,9 +110,10 @@ def test_orca6_writer_eliminates_invalid_bare_cabs_and_relativistic_keywords() -
         deck_rel = generate_dlpno_ccsd_f12(coords, basis=basis, rel_mode="auto")
         tokens_rel = _header_tokens(deck_rel)
         assert "Relativistic" not in deck_rel
+        assert "DLPNO" not in deck_rel
         assert "CABS" not in tokens_rel
         assert "DKH2" in tokens_rel
-        assert "TightPNO" in tokens_rel
+        assert "TightPNO" not in tokens_rel
         assert "DefGrid3" in tokens_rel
         assert "TightSCF" in tokens_rel
         assert 'CABS "AutoAux"' in deck_rel

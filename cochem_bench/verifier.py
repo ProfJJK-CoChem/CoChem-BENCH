@@ -25,6 +25,13 @@ DEFAULT_PROVENANCE_TAGS: dict[str, str] = {
     "d1_diagnostic": "[M]",
 }
 
+T1_D1_SINGLE_REFERENCE_CAVEAT: str = (
+    "Passing T1/D1 diagnostic thresholds is a necessary screen for single-reference "
+    "character, not a standalone proof of single-reference sufficiency; corroborate "
+    "sensitive systems with complementary multireference diagnostics (e.g., %TAE[(T)], "
+    "natural orbital occupations, or CASSCF/MRCI)."
+)
+
 
 class ProvenancePayload(BaseModel):
     input: dict[str, Any]
@@ -34,6 +41,8 @@ class ProvenancePayload(BaseModel):
     orca_version: str
     rule_7_compliance: dict[str, Any] = Field(default_factory=dict)
     frozen_core_audit: list[dict[str, Any]] = Field(default_factory=list)
+    single_reference_caveat: str = T1_D1_SINGLE_REFERENCE_CAVEAT
+    t1_d1_is_sufficient_proof: bool = False
 
 
 def verify_multireference_gate(orca_output: str, spin_multiplicity: int = 1) -> dict[str, Any]:
@@ -58,6 +67,8 @@ def verify_multireference_gate(orca_output: str, spin_multiplicity: int = 1) -> 
         "t1_threshold": t1_thresh,
         "d1_threshold": d1_thresh,
         "status": "PASSED" if passed else "MULTIREFERENCE_WARNING",
+        "single_reference_caveat": T1_D1_SINGLE_REFERENCE_CAVEAT,
+        "t1_d1_is_sufficient_proof": False,
     }
 
 
@@ -161,6 +172,8 @@ def audit_diagnostics(
         "frozen_core_audit": fc_audit,
         "spin_audit": spin_audit,
         "findings": findings,
+        "single_reference_caveat": T1_D1_SINGLE_REFERENCE_CAVEAT,
+        "t1_d1_is_sufficient_proof": False,
         "provenance_tag": "[M]",
     }
 

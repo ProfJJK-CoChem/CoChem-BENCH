@@ -6,6 +6,8 @@ CABS auxiliary basis selection, and scalar-relativistic (-DK / DKH / ZORA / x2c)
 
 from __future__ import annotations
 
+import re
+
 # Complete IUPAC periodic table: Z = 1 (H) through Z = 118 (Og)
 PERIODIC_TABLE_ATOMIC_NUMBERS: dict[str, int] = {
     "H": 1, "He": 2,
@@ -123,3 +125,54 @@ def get_cabs_auxiliary_basis(orbital_basis: str) -> str:
         raise ValueError(f"No CABS auxiliary basis registered for {orbital_basis}")
 
     return cabs_registry[orbital_basis]
+
+
+_CORE_VALENCE_BASIS_RE = re.compile(
+    r"^(?:aug-)?cc-pw?cv[dtq56]z(?:-(?:f12|dk|dk3))?$",
+    re.IGNORECASE,
+)
+_NO_FROZEN_CORE_RE = re.compile(r"\bno_?frozen_?core\b|\bfc_none\b", re.IGNORECASE)
+
+
+def is_core_valence_basis(basis: str) -> bool:
+    """Return True iff ``basis`` belongs to a core-valence correlation basis family.
+
+    Permitted families: ``cc-pCVXZ``, ``aug-cc-pCVXZ``, ``cc-pwCVXZ``, ``aug-cc-pwCVXZ``
+    (with optional ``-DK``, ``-DK3``, or ``-F12`` suffixes). Valence-only families such as
+    ``cc-pVXZ``, ``aug-cc-pVXZ``, and ``def2-*`` return False.
+    """
+    if not isinstance(basis, str) or not basis.strip():
+        return False
+    return _CORE_VALENCE_BASIS_RE.fullmatch(basis.strip()) is not None
+
+
+def validate_core_valence_basis_consistency(
+    basis: str,
+    *,
+    frozen_core: bool = True,
+    keywords: str | list[str] | tuple[str, ...] | None = None,
+) -> None:
+    """Fail-closed guard blocking all-electron correlation on valence-only basis sets.
+
+    Raises ``ValueError`` whenever ``frozen_core=False`` or ``NoFrozenCore`` is requested
+    with a basis outside the core-valence families (``cc-pCVXZ``, ``aug-cc-pCVXZ``,
+    ``cc-pwCVXZ``, ``aug-cc-pwCVXZ``).
+    """
+    if not isinstance(basis, str) or not basis.strip():
+        raise ValueError(f"Basis set must be a non-empty string, got {basis!r}.")
+
+    kw_text = ""
+    if isinstance(keywords, str):
+        kw_text = keywords
+    elif keywords is not None:
+        kw_text = " ".join(str(k) for k in keywords)
+
+    all_electron_requested = (not frozen_core) or bool(_NO_FROZEN_CORE_RE.search(kw_text))
+    if all_electron_requested and not is_core_valence_basis(basis):
+        raise ValueError(
+            "Core-valence basis consistency violation: all-electron correlation "
+            "(frozen_core=False / NoFrozenCore) is prohibited on valence-only basis "
+            f"{basis!r}. Use a core-valence basis family "
+            "(cc-pCVXZ, aug-cc-pCVXZ, cc-pwCVXZ, or aug-cc-pwCVXZ)."
+        )
+
